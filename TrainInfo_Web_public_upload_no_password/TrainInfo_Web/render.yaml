@@ -1,7 +1,0 @@
-services:
-  - type: web
-    name: traininfo-web
-    runtime: node
-    buildCommand: npm install
-    startCommand: npm start
-    healthCheckPath: /api/healthz
