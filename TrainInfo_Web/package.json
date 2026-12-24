@@ -1,0 +1,12 @@
+{
+  "name": "traininfo-web",
+  "version": "1.2.0",
+  "private": true,
+  "description": "iPhone-friendly web version of TrainInfo train operation lookup",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.js"
+  }
+}
