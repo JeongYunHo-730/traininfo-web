@@ -1,0 +1,1155 @@
+'use strict';
+
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const Busboy = require('busboy');
+const ExcelJS = require('exceljs');
+
+const PORT = Number(process.env.PORT || 3000);
+const HOST = process.env.HOST || '0.0.0.0';
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const KORAIL_ENDPOINT = 'https://www.korail.com/classes/com.korail.mobile.trainsInfo.TrainSchedule';
+const FORMATION_PLANS_PATH = path.join(PUBLIC_DIR, 'formation-plans.json');
+const FORMATION_PLANS = JSON.parse(fs.readFileSync(FORMATION_PLANS_PATH, 'utf8'));
+const SUPABASE_URL = String(process.env.SUPABASE_URL || '').replace(/\/+$/, '');
+const SUPABASE_SERVICE_ROLE_KEY = String(process.env.SUPABASE_SERVICE_ROLE_KEY || '');
+const SUPABASE_TABLE = process.env.SUPABASE_TABLE || 'formation_plans';
+
+const TRAIN_TYPES = {
+  '00': 'KTX', '01': '새마을호', '02': '무궁화호', '03': '통근열차',
+  '04': '누리로', '05': '혼합열차', '06': '소화물', '07': 'KTX-산천',
+  '08': 'ITX-새마을', '09': 'ITX-청춘', '10': 'KTX-산천', '11': '건설새마을호',
+  '12': '건설무궁화호', '14': '건설비둘기호', '15': 'ITX-청춘', '17': 'SRT',
+  '18': 'ITX-마음', '19': 'KTX-청룡', '21': '화물열차', '22': '근거리',
+  '31': '건설화물열차', '41': '공사', '42': '단행', '43': '시운전'
+};
+
+const PLAN_TYPE_NAMES = { ktx: 'KTX', eum: 'KTX-이음' };
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8', '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8', '.svg': 'image/svg+xml',
+  '.png': 'image/png', '.ico': 'image/x-icon'
+};
+
+function sendJson(res, statusCode, payload) {
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff'
+  });
+  res.end(JSON.stringify(payload));
+}
+
+function storageConfigured() {
+  return Boolean(SUPABASE_URL && SUPABASE_SERVICE_ROLE_KEY);
+}
+
+async function supabaseRequest(resource, options = {}) {
+  if (!storageConfigured()) {
+    throw new Error('저장소 설정이 필요합니다. Render에 SUPABASE_URL과 SUPABASE_SERVICE_ROLE_KEY를 등록해 주세요.');
+  }
+  const response = await fetch(`${SUPABASE_URL}/rest/v1/${resource}`, {
+    ...options,
+    headers: {
+      apikey: SUPABASE_SERVICE_ROLE_KEY,
+      Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+      'Content-Type': 'application/json',
+      ...(options.headers || {})
+    },
+    signal: options.signal || AbortSignal.timeout(20000)
+  });
+  const text = await response.text();
+  let data = null;
+  if (text) {
+    try { data = JSON.parse(text); } catch { data = text; }
+  }
+  if (!response.ok) {
+    const detail = typeof data === 'string' ? data : JSON.stringify(data);
+    throw new Error(`저장소 요청 실패 (HTTP ${response.status}): ${String(detail).slice(0, 350)}`);
+  }
+  return data;
+}
+
+function cleanString(value) {
+  return String(value ?? '').replace(/\u00a0/g, ' ').trim();
+}
+
+function normalizeHeader(value) {
+  return cleanString(value).toLowerCase().replace(/[\s\r\n_()（）.·\-]/g, '');
+}
+
+function cellText(row, index) {
+  return index >= 0 ? cleanString(row[index]) : '';
+}
+
+// Older uploads may already contain the same merged Excel route range repeated
+// as a complete cycle (for example, J:N becoming the same four-stop route x5).
+// Collapse repeated full route cycles (including partial trailing copies) while
+// preserving distinct operating legs.
+function compactRepeatedRoute(routeText) {
+  const original = cleanString(routeText);
+  if (!original) return '';
+  const parts = original
+    .split(/\s*(?:→|➜|⇒)\s*/)
+    .map((part) => cleanString(part))
+    .filter(Boolean);
+  if (parts.length < 2) return original.replace(/\s*(?:→|➜|⇒)\s*/g, ' → ');
+
+  // Excel data imported by older versions may contain the same full route
+  // cycle repeated several times. Compare normalized tokens so whitespace,
+  // line breaks and non-breaking spaces do not prevent de-duplication. Also
+  // allow a final partial cycle (some merged-cell exports truncate the tail).
+  const fingerprints = parts.map((part) => part.replace(/[\s\u00a0\u200b]+/g, ''));
+  for (let period = 2; period <= Math.floor(parts.length / 2); period += 1) {
+    let repeated = true;
+    for (let index = period; index < parts.length; index += 1) {
+      if (fingerprints[index] !== fingerprints[index % period]) {
+        repeated = false;
+        break;
+      }
+    }
+    if (repeated) return parts.slice(0, period).join(' → ');
+  }
+  return parts.join(' → ');
+}
+
+// ExcelJS cells may contain null values, rich text, hyperlinks, formulas, or dates.
+// Do not read cell.text directly: some empty/merged cells can throw
+// "Cannot read properties of null (reading 'toString')" in ExcelJS.
+function excelValueToText(value) {
+  if (value === null || value === undefined) return '';
+  if (value instanceof Date) {
+    // Excel time cells are returned as Date objects based on the 1899 epoch.
+    // Convert those to a displayable clock value for time-column parsing.
+    if (value.getUTCFullYear() <= 1900) {
+      return `${String(value.getUTCHours()).padStart(2, '0')}:${String(value.getUTCMinutes()).padStart(2, '0')}`;
+    }
+    return value.toISOString();
+  }
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return cleanString(value);
+  }
+  if (Array.isArray(value.richText)) {
+    return cleanString(value.richText.map((part) => part && part.text != null ? String(part.text) : '').join(''));
+  }
+  if (Object.prototype.hasOwnProperty.call(value, 'text')) {
+    return cleanString(value.text);
+  }
+  if (Object.prototype.hasOwnProperty.call(value, 'result')) {
+    return excelValueToText(value.result);
+  }
+  if (Object.prototype.hasOwnProperty.call(value, 'error')) {
+    return cleanString(value.error);
+  }
+  // Formula cells without a cached result and unsupported objects are blank
+  // for the fields used by the formation-plan parser.
+  return '';
+}
+
+function excelCellToText(cell) {
+  if (!cell) return '';
+  // In ExcelJS, merged cells can expose the master cell's value through
+  // each merged position. Read only the top-left master cell so merged
+  // route ranges (for example J:N) are not concatenated repeatedly.
+  if (cell.isMerged && cell.master && cell.master.address !== cell.address) return '';
+  return excelValueToText(cell.value);
+}
+
+function setNumbersFromCell(value) {
+  const text = cleanString(value);
+  if (!text) return [];
+  const found = [];
+  const tokenPattern = /(?:^|[\s→,;/])([0-9]{1,4})(?:\s*편성)?(?=$|[\s→,;/])/g;
+  let match;
+  while ((match = tokenPattern.exec(text)) !== null) {
+    const number = match[1].replace(/^0+(?=\d)/, '');
+    if (number && !found.includes(number)) found.push(number);
+  }
+  const namedSetTokenPattern = /(?:산|이음)\s*(\d{1,4})/g;
+  while ((match = namedSetTokenPattern.exec(text)) !== null) {
+    const number = match[1].replace(/^0+(?=\d)/, '');
+    if (number && !found.includes(number)) found.push(number);
+  }
+  if (!found.length && /^\d{1,4}$/.test(text)) found.push(text.replace(/^0+(?=\d)/, ''));
+  return found;
+}
+
+function extractTrainNumbers(routeText) {
+  const primary = new Set();
+  const secondary = new Set();
+  const route = cleanString(routeText).replace(/[A-Za-z]+\d+/g, '').replace(/이음\s*\d+/g, '');
+  let depth = 0;
+  let index = 0;
+  while (index < route.length) {
+    const char = route[index];
+    if (char === '(' || char === '（') { depth += 1; index += 1; continue; }
+    if (char === ')' || char === '）') { depth = Math.max(0, depth - 1); index += 1; continue; }
+    if (/\d/.test(char)) {
+      let end = index + 1;
+      while (end < route.length && /\d/.test(route[end])) end += 1;
+      const token = route.slice(index, end).replace(/^0+(?=\d)/, '');
+      if (token) (depth > 0 ? secondary : primary).add(token);
+      index = end;
+      continue;
+    }
+    index += 1;
+  }
+  return { primaryTrainNos: [...primary], secondaryTrainNos: [...secondary] };
+}
+
+function validateIsoDate(value) {
+  const date = String(value || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
+  const [year, month, day] = date.split('-').map(Number);
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  return parsed.getUTCFullYear() === year && parsed.getUTCMonth() === month - 1 && parsed.getUTCDate() === day;
+}
+
+function excelTimeText(value) {
+  const text = cleanString(value);
+  if (!text) return '';
+  const clock = /^(\d{1,2}):(\d{2})(?::\d{2})?$/.exec(text);
+  if (clock) return `${String(Number(clock[1])).padStart(2, '0')}:${clock[2]}`;
+  const numeric = Number(text);
+  if (Number.isFinite(numeric) && numeric >= 0 && numeric < 1 && (text.includes('.') || text === '0')) {
+    const minutes = Math.round(numeric * 24 * 60) % (24 * 60);
+    return `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
+  }
+  if (/^\d{4}$/.test(text)) return `${text.slice(0, 2)}:${text.slice(2, 4)}`;
+  return '';
+}
+
+function clockMinutes(value) {
+  const match = /^(\d{2}):(\d{2})$/.exec(cleanString(value));
+  return match ? Number(match[1]) * 60 + Number(match[2]) : null;
+}
+
+function normalizeDepotLabel(value) {
+  const label = cleanString(value).replace(/\s+/g, '/').replace(/\/+$/, '');
+  if (!label) return '';
+  if (/(기지|주박|반복|검수|비대|대기)$/.test(label)) return label;
+  return `${label}기지`;
+}
+
+function routeDepotMentions(route) {
+  const matches = String(route || '').match(/[가-힣A-Za-z0-9·]+비대/g) || [];
+  return [...new Set(matches.map(cleanString))];
+}
+
+function resolveDepotName(group, arrivalStation = '', planType = 'ktx') {
+  const raw = cleanString(group).replace(/[\r\n]+/g, '/').replace(/\s+/g, '');
+  if (!raw) return '';
+  const station = cleanString(arrivalStation).replace(/\s+/g, '');
+
+  // KTX-Eum Excel groups the two depots in one inbound-time column.
+  // Resolve the actual depot from the terminal station when it is unambiguous.
+  if (planType === 'eum' && /이문/.test(raw) && /울산/.test(raw)) {
+    if (/(울산|부전|태화강|신경주|경주)/.test(station)) return '울산기지';
+    // The paired column defaults to the 수도권 이문기지 unless the terminal
+    // station clearly identifies the 울산 side of the group.
+    return '이문기지';
+  }
+  if (planType === 'eum' && /고양/.test(raw) && /강릉/.test(raw)) {
+    if (/(강릉|정동진)/.test(station)) return '강릉기지';
+    // The paired column defaults to 고양 when the destination is not 강릉.
+    return '고양기지';
+  }
+  return normalizeDepotLabel(raw);
+}
+
+function makeInventoryRow(formationValue, location, note, planType, sourceRow) {
+  const formation = cleanString(formationValue);
+  const formationNumbers = setNumbersFromCell(formation);
+  if (!formation || !formationNumbers.length || !location) return null;
+  return {
+    dia: '기지 대기/검수',
+    formation,
+    formationNumber: formationNumbers.length === 1 ? formationNumbers[0] : '',
+    formationNumbers,
+    origin: '',
+    destination: '',
+    route: '',
+    section: `${PLAN_TYPE_NAMES[planType]} 기지별 대기/검수 현황`,
+    sourceRow,
+    primaryTrainNos: [],
+    secondaryTrainNos: [],
+    isInventory: true,
+    currentLocation: cleanString(location),
+    locationNote: cleanString(note),
+    isIdle: true
+  };
+}
+
+function excelFillKey(cell) {
+  if (!cell || !cell.fill || cell.fill.type !== 'pattern' || cell.fill.pattern !== 'solid') return '';
+  const color = cell.fill.fgColor || cell.fill.bgColor || {};
+  if (color.argb) return `argb:${String(color.argb).toUpperCase()}`;
+  if (color.rgb) return `rgb:${String(color.rgb).toUpperCase()}`;
+  if (color.theme !== undefined && color.theme !== null) {
+    const tint = Number(color.tint || 0);
+    return `theme:${color.theme}:tint:${Math.round(tint * 10000) / 10000}`;
+  }
+  if (color.indexed !== undefined && color.indexed !== null) return `indexed:${color.indexed}`;
+  return '';
+}
+
+function depotNameFromLabel(value) {
+  const text = cleanString(value).replace(/\s+/g, '');
+  if (/^강릉(?:기지|차량사업소)?$/.test(text)) return '강릉기지';
+  if (/^고양(?:기지|차량사업소)?$/.test(text)) return '고양기지';
+  if (/^이문(?:기지|차량사업소)?$/.test(text)) return '이문기지';
+  if (/^울산(?:기지|차량사업소)?$/.test(text)) return '울산기지';
+  if (/^부발(?:기지|차량사업소)?$/.test(text)) return '부발기지';
+  if (/^부산(?:기지|차량사업소)?$/.test(text)) return '부산기지';
+  if (/^호남(?:기지|차량사업소)?$/.test(text)) return '호남기지';
+  return '';
+}
+
+function depotGroupName(value, arrivalStation = '', planType = 'ktx') {
+  const raw = cleanString(value).replace(/\s+/g, '');
+  if (!raw) return '';
+  if (planType === 'eum') return resolveDepotName(raw, arrivalStation, planType);
+  if (/고양/.test(raw)) return '고양기지';
+  if (/부산/.test(raw)) return '부산기지';
+  if (/호남/.test(raw)) return '호남기지';
+  if (/강릉/.test(raw)) return '강릉기지';
+  if (/이문/.test(raw)) return '이문기지';
+  if (/울산/.test(raw)) return '울산기지';
+  if (/부발/.test(raw)) return '부발기지';
+  return normalizeDepotLabel(raw);
+}
+
+function parseA1Address(address) {
+  const match = /^([A-Z]+)(\d+)$/i.exec(String(address || ''));
+  if (!match) return null;
+  let col = 0;
+  for (const char of match[1].toUpperCase()) col = col * 26 + char.charCodeAt(0) - 64;
+  return { row: Number(match[2]), col };
+}
+
+function mergedBoundsForCell(worksheet, cell) {
+  const defaultBounds = { top: cell.row, bottom: cell.row, left: cell.col, right: cell.col };
+  const merges = worksheet.model && Array.isArray(worksheet.model.merges)
+    ? worksheet.model.merges
+    : Object.keys(worksheet._merges || {});
+  for (const reference of merges) {
+    const parts = String(reference).split(':');
+    if (parts.length !== 2) continue;
+    const a = parseA1Address(parts[0]);
+    const b = parseA1Address(parts[1]);
+    if (!a || !b) continue;
+    if (cell.row >= Math.min(a.row, b.row) && cell.row <= Math.max(a.row, b.row)
+      && cell.col >= Math.min(a.col, b.col) && cell.col <= Math.max(a.col, b.col)) {
+      return { top: Math.min(a.row, b.row), bottom: Math.max(a.row, b.row), left: Math.min(a.col, b.col), right: Math.max(a.col, b.col) };
+    }
+  }
+  return defaultBounds;
+}
+
+function buildEumDepotColorMap(worksheet) {
+  const map = new Map();
+  worksheet.eachRow({ includeEmpty: true }, (row) => {
+    row.eachCell({ includeEmpty: true }, (cell) => {
+      const depot = depotNameFromLabel(excelCellToText(cell));
+      const color = excelFillKey(cell);
+      if (depot && color) map.set(color, depot);
+    });
+  });
+  return map;
+}
+
+function getDepotFromRowColor(worksheet, rowNumber, arrivalTrainCol, inboundDepotColumns, colorMap) {
+  if (!colorMap || !colorMap.size) return null;
+  const row = worksheet.getRow(rowNumber);
+  const candidates = [];
+  if (arrivalTrainCol >= 0) candidates.push(row.getCell(arrivalTrainCol + 1));
+  for (const column of inboundDepotColumns) candidates.push(row.getCell(column + 1));
+  let selectedColor = '';
+  for (const cell of candidates) {
+    const color = excelFillKey(cell);
+    if (color && colorMap.has(color)) { selectedColor = color; break; }
+  }
+  if (!selectedColor) return null;
+  let time = '';
+  for (const column of inboundDepotColumns) {
+    const cell = row.getCell(column + 1);
+    if (excelFillKey(cell) !== selectedColor) continue;
+    time = excelTimeText(excelCellToText(cell));
+    if (time) break;
+  }
+  return { depot: colorMap.get(selectedColor), time, color: selectedColor };
+}
+
+function parseDepotInventoryRows(worksheet, planType, colorMap = new Map()) {
+  if (planType !== 'eum') return [];
+  const labels = [];
+  worksheet.eachRow({ includeEmpty: true }, (row) => {
+    row.eachCell({ includeEmpty: true }, (cell) => {
+      const depot = depotNameFromLabel(excelCellToText(cell));
+      const fill = excelFillKey(cell);
+      if (!depot || !fill) return;
+      const bounds = mergedBoundsForCell(worksheet, cell);
+      labels.push({ depot, fill, bounds, address: cell.address });
+    });
+  });
+
+  const maxColumn = Math.max(Number(worksheet.columnCount) || 0, 28);
+  const midpoint = Math.floor(maxColumn / 2);
+  const inventoryRows = [];
+  const seen = new Set();
+  for (const label of labels) {
+    const endColumn = label.bounds.left <= midpoint ? midpoint : maxColumn;
+    const startColumn = label.bounds.right + 1;
+    if (startColumn > endColumn) continue;
+    for (let rowNumber = label.bounds.top; rowNumber <= label.bounds.bottom; rowNumber += 1) {
+      const row = worksheet.getRow(rowNumber);
+      for (let column = startColumn; column <= endColumn; column += 1) {
+        const cell = row.getCell(column);
+        const value = excelCellToText(cell);
+        // Inventory cells contain a plain set number (e.g. 18, 05) or a named set (이음13).
+        // Notes, inspection labels and date ranges are intentionally ignored.
+        if (!/^(?:\d{1,3}|(?:이음|산)\s*\d{1,3})$/.test(value)) continue;
+        const key = `${label.depot}|${value.replace(/\s+/g, '')}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const note = cleanString(row.getCell(column + 2).value);
+        const item = makeInventoryRow(value, label.depot, note, planType, rowNumber);
+        if (item) {
+          item.depotColor = label.fill;
+          inventoryRows.push(item);
+        }
+      }
+    }
+  }
+  return inventoryRows;
+}
+
+function normalizePlanHeader(value) {
+  return normalizeHeader(value).replace(/[\/\\]/g, '');
+}
+
+function findTimeStationPair(matrix, rowStart, rowEnd, firstColumn, secondColumn) {
+  const score = (column) => {
+    let timeCount = 0;
+    let textCount = 0;
+    for (let index = rowStart; index < Math.min(rowEnd, rowStart + 18); index += 1) {
+      const value = cellText(matrix[index] || [], column);
+      if (!value) continue;
+      if (excelTimeText(value)) timeCount += 1;
+      else if (/[가-힣]/.test(value)) textCount += 1;
+    }
+    return timeCount * 3 + textCount;
+  };
+  const firstScore = score(firstColumn);
+  const secondScore = score(secondColumn);
+  return firstScore >= secondScore
+    ? { timeColumn: firstColumn, stationColumn: secondColumn }
+    : { timeColumn: secondColumn, stationColumn: firstColumn };
+}
+
+function findGroupHeader(matrix, headerRowIndex, arrivalTrainCol) {
+  const names = /^(고양|부산|호남|강릉|이문|울산|부발)(?:기지)?(?:\/(?:고양|부산|호남|강릉|이문|울산|부발)(?:기지)?)?$/;
+  for (let rowIndex = headerRowIndex + 1; rowIndex <= Math.min(headerRowIndex + 3, matrix.length - 1); rowIndex += 1) {
+    const row = matrix[rowIndex] || [];
+    const groupColumns = [];
+    row.forEach((value, column) => {
+      const normalized = cleanString(value).replace(/\s+/g, '').replace(/기지/g, '');
+      if (names.test(normalized)) groupColumns.push({ column, label: cleanString(value) });
+    });
+    if (groupColumns.length >= 2) {
+      return {
+        rowIndex,
+        outbound: groupColumns.filter((item) => item.column < arrivalTrainCol),
+        inbound: groupColumns.filter((item) => item.column > arrivalTrainCol)
+      };
+    }
+  }
+  return { rowIndex: headerRowIndex + 1, outbound: [], inbound: [] };
+}
+
+async function parseWorkbook(buffer, planType, planDate, sourceFile, titleOverride = '') {
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.load(buffer);
+  if (!workbook.worksheets.length) throw new Error('엑셀 파일에 읽을 수 있는 시트가 없습니다.');
+  const weekdayNames = ['일', '월', '화', '수', '목', '금', '토'];
+  const weekdayName = weekdayNames[new Date(`${planDate}T00:00:00Z`).getUTCDay()];
+  const weekdayAliases = { '일': ['일', '일요일', 'sun', 'sunday'], '월': ['월', '월요일', 'mon', 'monday'], '화': ['화', '화요일', 'tue', 'tuesday'], '수': ['수', '수요일', 'wed', 'wednesday'], '목': ['목', '목요일', 'thu', 'thursday'], '금': ['금', '금요일', 'fri', 'friday'], '토': ['토', '토요일', 'sat', 'saturday'] };
+  const allWeekdayNames = Object.values(weekdayAliases).flat();
+  const hasWeekdaySheets = workbook.worksheets.some((sheet) => allWeekdayNames.includes(cleanString(sheet.name).toLowerCase()));
+  const matchingSheet = workbook.worksheets.find((sheet) => weekdayAliases[weekdayName].includes(cleanString(sheet.name).toLowerCase()));
+  if (hasWeekdaySheets && !matchingSheet) throw new Error(`선택한 날짜는 ${weekdayName}요일이지만 엑셀에 해당 요일 시트가 없습니다.`);
+  const worksheet = matchingSheet || workbook.worksheets[0];
+
+  const matrix = [];
+  worksheet.eachRow({ includeEmpty: true }, (row, rowNumber) => {
+    const columnCount = Math.max(Number(worksheet.columnCount) || 0, Number(row.cellCount) || 0);
+    matrix[rowNumber - 1] = Array.from({ length: columnCount }, (_, index) => excelCellToText(row.getCell(index + 1)));
+  });
+  if (!matrix.length) throw new Error('엑셀 시트에 데이터가 없습니다.');
+
+  const formationAliases = ['편성', '편성번호', '차량편성', '차량편성번호', '차량번호', '열차편성', '편성no', '편성정보'];
+  const diaAliases = ['dia', '다이아', '운용dia'];
+  const routeAliases = ['행로', '운행행로', '운행열차', '열차번호', '운행번호', '열차운행번호', '운행구간', '운행열번'];
+  const sectionAliases = ['기지', '소속기지', '출고기지', '차량기지'];
+  const aliasIndex = (headers, aliases) => headers.findIndex((header) => aliases.some((alias) => header === alias || (alias.length >= 3 && header.startsWith(alias))));
+
+  // Weekday workbooks may place operating tables at different row positions,
+  // and KTX workbooks may contain several depot-specific blocks. Discover all
+  // header blocks from their labels instead of relying on fixed row numbers.
+  const blocks = [];
+  for (let rowIndex = 0; rowIndex < matrix.length; rowIndex += 1) {
+    const headers = (matrix[rowIndex] || []).map(normalizePlanHeader);
+    const formationCol = aliasIndex(headers, formationAliases);
+    if (formationCol < 0) continue;
+    const diaCol = aliasIndex(headers, diaAliases);
+    const sectionCol = aliasIndex(headers, sectionAliases);
+    const routeCols = [];
+    headers.forEach((header, column) => {
+      if (routeAliases.some((alias) => header === alias || (alias.length >= 3 && header.startsWith(alias)))) routeCols.push(column);
+    });
+    if (routeCols.length) blocks.push({ rowIndex, formationCol, diaCol, sectionCol, routeCols });
+  }
+  if (!blocks.length) {
+    throw new Error('엑셀에서 편성/편성번호 및 행로 열 제목을 찾지 못했습니다. 선택 날짜의 요일 시트와 열 제목을 확인해 주세요.');
+  }
+
+  const eumDepotColors = planType === 'eum' ? buildEumDepotColorMap(worksheet) : new Map();
+  const rows = [];
+  for (let blockIndex = 0; blockIndex < blocks.length; blockIndex += 1) {
+    const block = blocks[blockIndex];
+    const nextBlock = blocks[blockIndex + 1];
+    const blockEnd = nextBlock ? nextBlock.rowIndex : matrix.length;
+    const headerRow = matrix[block.rowIndex] || [];
+    const normalizedHeaders = headerRow.map(normalizePlanHeader);
+    const departureTrainCol = aliasIndex(normalizedHeaders, ['출고열번', '출발열번', '출발열차번호', '출발열번']);
+    const arrivalTrainCol = aliasIndex(normalizedHeaders, ['도착열번', '도착열차번호', '도착열번']);
+    const groupHeader = findGroupHeader(matrix, block.rowIndex, arrivalTrainCol >= 0 ? arrivalTrainCol : Math.max(...block.routeCols));
+    const groupRow = matrix[groupHeader.rowIndex] || [];
+    const arrivalPair = arrivalTrainCol >= 0
+      ? findTimeStationPair(matrix, groupHeader.rowIndex + 1, blockEnd, arrivalTrainCol + 1, arrivalTrainCol + 2)
+      : { timeColumn: -1, stationColumn: -1 };
+    const departurePair = departureTrainCol >= 0
+      ? findTimeStationPair(matrix, groupHeader.rowIndex + 1, blockEnd, Math.max(0, departureTrainCol - 2), departureTrainCol - 1)
+      : { timeColumn: -1, stationColumn: -1 };
+
+    const inboundDepotColumns = groupHeader.inbound.map((item) => item.column);
+    const outboundDepotColumns = groupHeader.outbound.map((item) => item.column);
+    const dataStart = Math.max(block.rowIndex + 1, groupHeader.rowIndex + 1);
+
+    for (let rowIndex = dataStart; rowIndex < blockEnd; rowIndex += 1) {
+      const row = matrix[rowIndex] || [];
+      const formation = cellText(row, block.formationCol);
+      const routeParts = [...new Set(block.routeCols.map((column) => cellText(row, column)).filter(Boolean))];
+      const route = compactRepeatedRoute(routeParts.join(' → '));
+      const dia = cellText(row, block.diaCol);
+      if (!formation && !route && !dia) continue;
+      // Ignore title rows, section separators and repeated header labels.
+      if (normalizePlanHeader(formation) === '편성' || /기지$/.test(formation)) continue;
+
+      const trainNumbers = extractTrainNumbers(route);
+      const formationNumbers = setNumbersFromCell(formation);
+      const arrivalTime = arrivalPair.timeColumn >= 0 ? excelTimeText(cellText(row, arrivalPair.timeColumn)) : '';
+      const arrivalStation = arrivalPair.stationColumn >= 0 ? cellText(row, arrivalPair.stationColumn) : '';
+      const colorDepot = planType === 'eum'
+        ? getDepotFromRowColor(worksheet, rowIndex + 1, arrivalTrainCol, inboundDepotColumns, eumDepotColors)
+        : null;
+      const finalDepotOptions = [];
+
+      if (planType === 'eum' && colorDepot) {
+        finalDepotOptions.push({ depot: colorDepot.depot, time: colorDepot.time });
+      }
+      // KTX depots are explicitly listed in the three inbound group columns.
+      // For Eum, these group labels are only a fallback; the workbook's fill
+      // colors are the primary source of depot identity.
+      for (const item of groupHeader.inbound) {
+        const raw = cellText(row, item.column);
+        if (!raw) continue;
+        const time = excelTimeText(raw);
+        if (time) {
+          const depot = depotGroupName(item.label, arrivalStation, planType);
+          if (depot && !finalDepotOptions.some((option) => option.depot === depot && option.time === time)) {
+            finalDepotOptions.push({ depot, time });
+          }
+        } else if (/(기지|주박|반복|비대|대기|검수)/.test(raw)) {
+          finalDepotOptions.push({ depot: raw.replace(/\s+/g, ' ').trim(), time: '' });
+        }
+      }
+      const finalDepot = finalDepotOptions.find((option) => option.time) || finalDepotOptions[0] || null;
+      const routeLocations = routeDepotMentions(route);
+      const departureBaseValues = outboundDepotColumns.map((column) => cellText(row, column)).filter(Boolean);
+      const departureBase = departureBaseValues.find((value) => /(기지|주박|반복|비대|대기|검수|ES|출고)/i.test(value)) || '';
+      const hasTrainOperation = trainNumbers.primaryTrainNos.length > 0 || trainNumbers.secondaryTrainNos.length > 0;
+      let currentLocation = !hasTrainOperation
+        ? (routeLocations.at(-1) || departureBase || (/^(?:[가-힣]+기지|[가-힣]+비대|[가-힣]+주박)$/.test(route) ? route : ''))
+        : '';
+      if (!hasTrainOperation && !currentLocation && colorDepot) currentLocation = colorDepot.depot;
+
+      const arrivalMinutes = clockMinutes(arrivalTime);
+      const entryMinutes = finalDepot?.time ? clockMinutes(finalDepot.time) : null;
+      const finalDepotNextDay = arrivalMinutes !== null && entryMinutes !== null && entryMinutes < arrivalMinutes;
+      const departureTime = departurePair.timeColumn >= 0 ? excelTimeText(cellText(row, departurePair.timeColumn)) : '';
+      const departureStation = departurePair.stationColumn >= 0 ? cellText(row, departurePair.stationColumn) : '';
+
+      rows.push({
+        dia,
+        formation,
+        formationNumber: /^\d{1,4}$/.test(formation) ? formation.replace(/^0+(?=\d)/, '') : (formationNumbers.length === 1 ? formationNumbers[0] : ''),
+        formationNumbers,
+        origin: departureStation,
+        destination: arrivalStation,
+        departureTime,
+        departureStation,
+        departureTrainNo: departureTrainCol >= 0 ? cellText(row, departureTrainCol) : '',
+        arrivalTrainNo: arrivalTrainCol >= 0 ? cellText(row, arrivalTrainCol) : '',
+        arrivalStation,
+        arrivalTime,
+        finalDepot: finalDepot?.depot || '',
+        finalDepotTime: finalDepot?.time || '',
+        finalDepotNextDay,
+        route,
+        routeLocations,
+        currentLocation,
+        isIdle: !hasTrainOperation && Boolean(currentLocation),
+        section: cellText(row, block.sectionCol) || (planType === 'ktx' ? 'KTX 편성운용계획' : 'KTX-이음 차량편성표'),
+        sourceRow: rowIndex + 1,
+        primaryTrainNos: trainNumbers.primaryTrainNos,
+        secondaryTrainNos: trainNumbers.secondaryTrainNos
+      });
+    }
+  }
+
+  rows.push(...parseDepotInventoryRows(worksheet, planType, eumDepotColors));
+  if (!rows.some((row) => row.formationNumbers.length || row.primaryTrainNos.length || row.secondaryTrainNos.length)) {
+    throw new Error('편성표에서 검색 가능한 데이터 행을 찾지 못했습니다. 편성번호와 행로/기지 현황을 확인해 주세요.');
+  }
+  const title = cleanString(titleOverride) || `${PLAN_TYPE_NAMES[planType]} 편성표`;
+  return { planType, date: planDate, title, sourceFile, sourceSheet: worksheet.name, rows };
+}
+
+function previewSummary(plan) {
+  const rows = Array.isArray(plan.rows) ? plan.rows : [];
+  const formationSet = new Set();
+  const depotCounts = new Map();
+  let operatingCount = 0;
+  let stabledCount = 0;
+  let inventoryCount = 0;
+  let missingFormationCount = 0;
+  let missingRouteCount = 0;
+  for (const row of rows) {
+    const numbers = Array.isArray(row.formationNumbers) ? row.formationNumbers : [];
+    numbers.forEach((number) => formationSet.add(String(number)));
+    if (!numbers.length && !row.formation) missingFormationCount += 1;
+    const hasOperation = !row.isInventory && ((row.primaryTrainNos || []).length || (row.secondaryTrainNos || []).length);
+    if (hasOperation) operatingCount += 1;
+    else if (row.isInventory || row.isIdle || row.currentLocation) stabledCount += 1;
+    if (row.isInventory) inventoryCount += 1;
+    if (!row.isInventory && row.route && !(row.primaryTrainNos || []).length && !(row.secondaryTrainNos || []).length) missingRouteCount += 1;
+    const depot = cleanString(row.currentLocation || row.finalDepot);
+    if (depot) depotCounts.set(depot, (depotCounts.get(depot) || 0) + 1);
+  }
+  const warnings = [];
+  if (!formationSet.size) warnings.push('편성번호를 찾지 못했습니다. 편성 열 제목과 셀 값을 확인해 주세요.');
+  if (missingFormationCount) warnings.push(`편성번호가 비어 있는 행 ${missingFormationCount}개를 건너뜁니다.`);
+  if (missingRouteCount) warnings.push(`행로는 있으나 열차번호를 추출하지 못한 행 ${missingRouteCount}개가 있습니다.`);
+  if (plan.planType === 'eum' && ![...depotCounts.keys()].length) warnings.push('기지 위치를 읽지 못했습니다. 기지명 범례 셀의 색상과 편성 셀 색상을 확인해 주세요.');
+  const samples = rows.filter((row) => (row.formationNumbers || []).length || row.currentLocation || row.finalDepot).slice(0, 8).map((row) => ({
+    formation: cleanString(row.formation),
+    displayFormation: plan.planType === 'eum' && /^\d{1,2}$/.test(cleanString(row.formationNumber)) ? String(Number(row.formationNumber) + 500) : cleanString(row.formationNumber || row.formation),
+    dia: cleanString(row.dia),
+    route: cleanString(row.route).slice(0, 130),
+    currentLocation: cleanString(row.currentLocation),
+    finalDepot: cleanString(row.finalDepot),
+    finalDepotTime: cleanString(row.finalDepotTime),
+    isInventory: Boolean(row.isInventory),
+    isIdle: Boolean(row.isIdle)
+  }));
+  return {
+    planType: plan.planType,
+    planTypeName: PLAN_TYPE_NAMES[plan.planType] || '편성표',
+    date: plan.date,
+    sourceFile: plan.sourceFile,
+    sourceSheet: plan.sourceSheet,
+    rowCount: rows.length,
+    uniqueFormationCount: formationSet.size,
+    operatingCount,
+    stabledCount,
+    inventoryCount,
+    warnings,
+    depotSummary: [...depotCounts.entries()].map(([depot, count]) => ({ depot, count })),
+    samples
+  };
+}
+
+function parseMultipart(req) {
+  return new Promise((resolve, reject) => {
+    let parser;
+    try {
+      parser = Busboy({
+        headers: req.headers,
+        limits: { fileSize: 12 * 1024 * 1024, files: 1, fields: 10 }
+      });
+    } catch (error) {
+      reject(new Error('업로드 요청 형식을 읽을 수 없습니다.'));
+      return;
+    }
+    const fields = {};
+    let file = null;
+    let uploadError = null;
+    parser.on('field', (name, value) => { fields[name] = value; });
+    parser.on('file', (fieldName, stream, info) => {
+      if (fieldName !== 'file') { stream.resume(); return; }
+      const chunks = [];
+      stream.on('data', (chunk) => chunks.push(chunk));
+      stream.on('limit', () => { uploadError = new Error('파일 용량은 12MB 이하만 업로드할 수 있습니다.'); });
+      stream.on('end', () => {
+        file = { buffer: Buffer.concat(chunks), filename: path.basename(info.filename || 'formation.xlsx'), mimeType: info.mimeType };
+      });
+    });
+    parser.on('error', reject);
+    parser.on('finish', () => {
+      if (uploadError) return reject(uploadError);
+      if (!file || !file.buffer.length) return reject(new Error('업로드할 엑셀 파일을 선택해 주세요.'));
+      resolve({ fields, file });
+    });
+    req.pipe(parser);
+  });
+}
+
+function legacyPlansForDate(date) {
+  return FORMATION_PLANS
+    .filter((plan) => plan.date === date)
+    .map((plan) => ({ ...plan, planType: 'ktx' }));
+}
+
+async function loadPlansForDate(date, planType = '') {
+  const fallbackPlans = legacyPlansForDate(date);
+  if (!storageConfigured()) return fallbackPlans.filter((plan) => !planType || plan.planType === planType);
+  try {
+    const query = new URLSearchParams({ select: 'id,plan_type,plan_date,title,source_file,row_count,rows,uploaded_at', plan_date: `eq.${date}` });
+    if (planType) query.set('plan_type', `eq.${planType}`);
+    const stored = await supabaseRequest(`${SUPABASE_TABLE}?${query.toString()}`);
+    const storedPlans = (Array.isArray(stored) ? stored : []).map((plan) => ({
+      date: plan.plan_date,
+      title: plan.title,
+      sourceFile: plan.source_file,
+      rows: Array.isArray(plan.rows) ? plan.rows : [],
+      planType: plan.plan_type
+    }));
+    const storedTypes = new Set(storedPlans.map((plan) => plan.planType));
+    const merged = [...storedPlans, ...fallbackPlans.filter((plan) => !storedTypes.has(plan.planType))];
+    return merged.filter((plan) => !planType || plan.planType === planType);
+  } catch (error) {
+    console.error('편성표 저장소 조회 오류:', error.message);
+    return fallbackPlans.filter((plan) => !planType || plan.planType === planType);
+  }
+}
+
+function normalizedPlanRow(row, planType = 'ktx') {
+  const formation = cleanString(row.formation || row.formationNumber);
+  const formationNumbers = Array.isArray(row.formationNumbers) && row.formationNumbers.length
+    ? row.formationNumbers.map((value) => String(value).replace(/^0+(?=\d)/, ''))
+    : setNumbersFromCell(formation);
+  const route = compactRepeatedRoute(row.route);
+  const parsedTrainNumbers = extractTrainNumbers(route);
+  return {
+    ...row,
+    formation,
+    formationNumber: cleanString(row.formationNumber),
+    formationNumbers,
+    route,
+    // Resolve paired KTX-Eum depot labels in both newly parsed and already
+    // stored Supabase rows (for example, '이문/울산기지' -> '이문기지').
+    finalDepot: row.finalDepot ? resolveDepotName(row.finalDepot, row.arrivalStation, planType) : '',
+    // Rebuild train-number indexes from the cleaned route so already-saved
+    // Supabase rows are corrected immediately without forcing a re-upload.
+    primaryTrainNos: parsedTrainNumbers.primaryTrainNos.length
+      ? parsedTrainNumbers.primaryTrainNos
+      : (Array.isArray(row.primaryTrainNos) ? row.primaryTrainNos.map(String) : []),
+    secondaryTrainNos: parsedTrainNumbers.secondaryTrainNos.length
+      ? parsedTrainNumbers.secondaryTrainNos
+      : (Array.isArray(row.secondaryTrainNos) ? row.secondaryTrainNos.map(String) : []),
+    routeLocations: Array.isArray(row.routeLocations) ? row.routeLocations.map(String) : []
+  };
+}
+
+async function getFormationInfo(trainNo, date) {
+  const plans = await loadPlansForDate(date);
+  if (!plans.length) {
+    return { status: 'unregistered', date, message: '이 날짜에 등록된 편성표가 없습니다.' };
+  }
+  const groups = [];
+  for (const plan of plans) {
+    const rows = (plan.rows || []).map((row) => normalizedPlanRow(row, plan.planType || 'ktx'));
+    const directMatches = rows.filter((row) => !row.isInventory && row.primaryTrainNos.includes(trainNo));
+    const linkedMatches = rows.filter((row) => !row.isInventory && row.secondaryTrainNos.includes(trainNo) && !row.primaryTrainNos.includes(trainNo));
+    const selected = directMatches.length ? directMatches : linkedMatches;
+    if (!selected.length) continue;
+    groups.push({
+      planType: plan.planType || 'ktx',
+      planTypeName: PLAN_TYPE_NAMES[plan.planType || 'ktx'] || '편성표',
+      planTitle: plan.title,
+      matchType: directMatches.length ? 'direct' : 'parenthetical',
+      matches: selected.map((row) => ({ ...row }))
+    });
+  }
+  if (!groups.length) return { status: 'not-found', date, message: '등록된 편성표에서 해당 열차번호를 찾지 못했습니다.' };
+  return {
+    status: groups.some((group) => group.matchType === 'direct') ? 'matched' : 'linked',
+    date,
+    groups
+  };
+}
+
+function canonicalFormationNumber(formation, planType) {
+  const value = cleanString(formation).replace(/^0+(?=\d)/, '');
+  if (planType === 'eum' && /^5\d{2}$/.test(value) && Number(value) >= 501) {
+    return String(Number(value) - 500);
+  }
+  return value;
+}
+
+async function getFormationSearchResults(formation, date, planType) {
+  const plans = await loadPlansForDate(date, planType);
+  if (!plans.length) return { status: 'unregistered', date, formation, planType, matches: [] };
+  const internalFormation = canonicalFormationNumber(formation, planType);
+  const searchNumbers = new Set([String(formation), internalFormation]);
+  const matches = [];
+  for (const plan of plans) {
+    for (const rawRow of plan.rows || []) {
+      const row = normalizedPlanRow(rawRow, plan.planType || planType || 'ktx');
+      if (!row.formationNumbers.some((number) => searchNumbers.has(String(number)))) continue;
+      matches.push({
+        ...row,
+        planType: plan.planType || planType || 'ktx',
+        planTypeName: PLAN_TYPE_NAMES[plan.planType || planType || 'ktx'] || '편성표',
+        planTitle: plan.title,
+        date,
+        displayFormationNumber: formation,
+        internalFormationNumber: row.formationNumber || (row.formationNumbers.length === 1 ? row.formationNumbers[0] : '')
+      });
+    }
+  }
+  const hasOperatingRows = matches.some((row) => !row.isInventory && (row.primaryTrainNos.length || row.secondaryTrainNos.length));
+  const hasLocationOnlyRows = matches.some((row) => row.isInventory || row.isIdle || row.currentLocation);
+  return {
+    status: matches.length ? (hasOperatingRows ? 'matched' : (hasLocationOnlyRows ? 'stabled' : 'matched')) : 'not-found',
+    date,
+    formation,
+    planType,
+    matches,
+    operatingCount: matches.filter((row) => !row.isInventory && (row.primaryTrainNos.length || row.secondaryTrainNos.length)).length,
+    locationCount: matches.filter((row) => row.isInventory || row.isIdle || row.currentLocation).length
+  };
+}
+
+async function getDepotStatus(date) {
+  const plans = await loadPlansForDate(date);
+  const depots = new Map();
+  const add = (depotName, bucket, item) => {
+    const name = cleanString(depotName) || '기지 미확인';
+    if (!depots.has(name)) depots.set(name, { depot: name, stabled: [], arrivals: [] });
+    depots.get(name)[bucket].push(item);
+  };
+  for (const plan of plans) {
+    for (const rawRow of plan.rows || []) {
+      const row = normalizedPlanRow(rawRow, plan.planType || 'ktx');
+      const internal = row.formationNumber || (row.formationNumbers || [])[0] || row.formation;
+      const display = plan.planType === 'eum' && /^\d{1,2}$/.test(String(internal || '')) ? String(Number(internal) + 500) : String(internal || '');
+      const item = { formation: display, planType: plan.planType, dia: row.dia || '', note: row.locationNote || '', sourceRow: row.sourceRow || null };
+      if (row.currentLocation || row.isIdle || row.isInventory) {
+        add(row.currentLocation || row.finalDepot || '위치 미확인', 'stabled', { ...item, location: row.currentLocation || row.finalDepot || '위치 미확인' });
+      }
+      if (!row.isInventory && !row.isIdle && row.finalDepot) {
+        add(row.finalDepot, 'arrivals', { ...item, station: row.arrivalStation || row.destination || '', arrivalTime: row.arrivalTime || '', depotTime: row.finalDepotTime || '', nextDay: Boolean(row.finalDepotNextDay) });
+      }
+    }
+  }
+  const result = [...depots.values()].map((group) => ({
+    ...group,
+    stabled: group.stabled.filter((item, index, list) => list.findIndex((other) => other.formation === item.formation && other.planType === item.planType && other.location === item.location) === index),
+    arrivals: group.arrivals.filter((item, index, list) => list.findIndex((other) => other.formation === item.formation && other.planType === item.planType && other.depotTime === item.depotTime) === index)
+  })).sort((a, b) => a.depot.localeCompare(b.depot, 'ko'));
+  return { date, depots: result, stabledCount: result.reduce((sum, group) => sum + group.stabled.length, 0), arrivalCount: result.reduce((sum, group) => sum + group.arrivals.length, 0), storageConfigured: storageConfigured() };
+}
+
+function formatTime(rawValue) {
+  const value = String(rawValue ?? '').trim();
+  if (!value || value === '999999') return '-';
+  if (!/^\d{4,6}$/.test(value)) return '-';
+  return `${value.slice(0, 2)}:${value.slice(2, 4)}`;
+}
+
+function toDelay(rawValue) {
+  const value = Number.parseInt(String(rawValue ?? '').trim(), 10);
+  return Number.isFinite(value) ? value : null;
+}
+
+async function handleSearch(req, res, requestUrl) {
+  const trainNo = (requestUrl.searchParams.get('trainNo') || '').trim();
+  const date = (requestUrl.searchParams.get('date') || '').trim();
+  if (!/^\d{1,6}$/.test(trainNo)) return sendJson(res, 400, { error: '열차 번호를 숫자로 입력해 주세요.' });
+  if (!/^\d{8}$/.test(date) || !validateIsoDate(`${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6, 8)}`)) {
+    return sendJson(res, 400, { error: '조회 날짜 형식이 올바르지 않습니다.' });
+  }
+
+  const upstreamUrl = new URL(KORAIL_ENDPOINT);
+  upstreamUrl.search = new URLSearchParams({
+    txtRunDt: date, txtTrnNo: trainNo, txtTrnGpCd: '101', Device: 'BH', Version: '999999999'
+  }).toString();
+  let data;
+  try {
+    const upstreamResponse = await fetch(upstreamUrl, {
+      method: 'GET',
+      headers: { 'Accept': 'application/json, text/plain, */*', Referer: 'https://www.korail.com/' },
+      signal: AbortSignal.timeout(15000)
+    });
+    if (!upstreamResponse.ok) return sendJson(res, 502, { error: `코레일 서버가 요청을 처리하지 않았습니다. (HTTP ${upstreamResponse.status})` });
+    data = await upstreamResponse.json();
+  } catch (error) {
+    const timedOut = error && (error.name === 'TimeoutError' || error.name === 'AbortError');
+    return sendJson(res, 502, { error: timedOut ? '코레일 서버 응답 시간이 초과되었습니다. 잠시 후 다시 시도해 주세요.' : '코레일 서버에 연결하거나 응답을 읽지 못했습니다. 서버 주소 또는 응답 형식이 변경되었을 수 있습니다.' });
+  }
+  if (!data || typeof data !== 'object') return sendJson(res, 502, { error: '코레일 서버에서 예상하지 못한 응답을 받았습니다.' });
+  const result = String(data.strResult ?? '');
+  const message = String(data.h_msg_txt ?? '');
+  if (result === 'FAIL' && message && message !== '필수입력항목에러') return sendJson(res, 404, { error: message });
+  const rawStops = data.time_infos && data.time_infos.time_info;
+  if (!Array.isArray(rawStops)) return sendJson(res, 404, { error: message || '해당 열차의 운행 정보를 찾지 못했습니다.' });
+
+  const trainTypeCode = String(data.h_trn_clsf_cd ?? '');
+  const stops = rawStops.map((stop) => ({
+    station: String(stop.h_stop_rs_stn_nm ?? ''),
+    arrival: formatTime(stop.h_arv_tm),
+    departure: formatTime(stop.h_dpt_tm),
+    delayMinutes: toDelay(stop.h_act_arv_dlay_tnum)
+  }));
+  const isoDate = `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6, 8)}`;
+  return sendJson(res, 200, {
+    trainNo, date, trainType: TRAIN_TYPES[trainTypeCode] || '열차',
+    formation: await getFormationInfo(trainNo, isoDate), stops
+  });
+}
+
+async function handleFormationSearch(req, res, requestUrl) {
+  const formation = (requestUrl.searchParams.get('formation') || '').trim().replace(/^0+(?=\d)/, '');
+  const date = (requestUrl.searchParams.get('date') || '').trim();
+  const planType = (requestUrl.searchParams.get('planType') || 'ktx').trim();
+  if (!/^\d{1,4}$/.test(formation)) return sendJson(res, 400, { error: '편성번호를 숫자로 입력해 주세요.' });
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !validateIsoDate(date)) return sendJson(res, 400, { error: '조회 날짜를 올바르게 선택해 주세요.' });
+  if (!['ktx', 'eum'].includes(planType)) return sendJson(res, 400, { error: '편성표 종류를 선택해 주세요.' });
+  return sendJson(res, 200, await getFormationSearchResults(formation, date, planType));
+}
+
+async function parsePlanFromRequest(req) {
+  const parsed = await parseMultipart(req);
+  const planType = cleanString(parsed.fields.planType).toLowerCase();
+  const planDate = cleanString(parsed.fields.planDate);
+  const title = cleanString(parsed.fields.title);
+  if (!['ktx', 'eum'].includes(planType)) throw new Error('편성표 종류를 KTX 또는 KTX-이음으로 선택해 주세요.');
+  if (!validateIsoDate(planDate)) throw new Error('편성표 기준 날짜를 올바르게 선택해 주세요.');
+  const extension = path.extname(parsed.file.filename).toLowerCase();
+  if (!['.xlsx', '.xlsm'].includes(extension)) throw new Error('Excel 통합 문서(.xlsx, .xlsm)만 업로드할 수 있습니다.');
+  const plan = await parseWorkbook(parsed.file.buffer, planType, planDate, parsed.file.filename, title);
+  return { plan, planType };
+}
+
+async function getExistingPlan(planType, planDate) {
+  const query = new URLSearchParams({
+    select: 'id,plan_type,plan_date,title,source_file,row_count,rows,uploaded_at',
+    plan_type: `eq.${planType}`, plan_date: `eq.${planDate}`, limit: '1'
+  });
+  const rows = await supabaseRequest(`${SUPABASE_TABLE}?${query.toString()}`);
+  return Array.isArray(rows) && rows.length ? rows[0] : null;
+}
+
+async function archivePlanVersion(plan, reason = 'replaced') {
+  if (!plan) return false;
+  await supabaseRequest('formation_plan_versions', {
+    method: 'POST',
+    headers: { Prefer: 'return=minimal' },
+    body: JSON.stringify({
+      plan_type: plan.plan_type,
+      plan_date: plan.plan_date,
+      title: plan.title || '편성표',
+      source_file: plan.source_file || '',
+      row_count: Number(plan.row_count || (Array.isArray(plan.rows) ? plan.rows.length : 0)),
+      rows: Array.isArray(plan.rows) ? plan.rows : [],
+      original_uploaded_at: plan.uploaded_at || null,
+      reason
+    })
+  });
+  return true;
+}
+
+function readJsonBody(req, maxBytes = 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        reject(new Error('요청 데이터가 너무 큽니다.'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); }
+      catch { reject(new Error('요청 JSON 형식이 올바르지 않습니다.')); }
+    });
+    req.on('error', reject);
+  });
+}
+
+async function handleFormationPlanPreview(req, res) {
+  let parsed;
+  try { parsed = await parsePlanFromRequest(req); }
+  catch (error) { return sendJson(res, 422, { error: error.message || '엑셀 편성표를 분석하지 못했습니다.' }); }
+  return sendJson(res, 200, { ok: true, preview: previewSummary(parsed.plan) });
+}
+
+async function handleFormationPlanUpload(req, res) {
+  let parsed;
+  try { parsed = await parsePlanFromRequest(req); }
+  catch (error) { return sendJson(res, 422, { error: error.message || '엑셀 편성표를 분석하지 못했습니다.' }); }
+  const { plan, planType } = parsed;
+  if (!storageConfigured()) return sendJson(res, 503, { error: 'Supabase 저장소 설정이 아직 없습니다. Render 환경 변수 SUPABASE_URL과 SUPABASE_SERVICE_ROLE_KEY를 확인해 주세요.' });
+  let historySaved = true;
+  try {
+    const existing = await getExistingPlan(plan.planType, plan.date);
+    if (existing) {
+      try { await archivePlanVersion(existing, 'replaced'); }
+      catch (historyError) {
+        historySaved = false;
+        console.warn('편성표 변경 이력 저장을 건너뜁니다. migration 실행 필요:', historyError.message);
+      }
+    }
+    const resource = `${SUPABASE_TABLE}?on_conflict=plan_type%2Cplan_date`;
+    const saved = await supabaseRequest(resource, {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
+      body: JSON.stringify({
+        plan_type: plan.planType,
+        plan_date: plan.date,
+        title: plan.title,
+        source_file: plan.sourceFile,
+        row_count: plan.rows.length,
+        rows: plan.rows,
+        uploaded_at: new Date().toISOString()
+      })
+    });
+    const preview = previewSummary(plan);
+    return sendJson(res, 200, {
+      ok: true,
+      message: `${PLAN_TYPE_NAMES[planType]} 편성표 ${plan.rows.length}행을 저장했습니다. (${plan.sourceSheet} 시트)`,
+      historySaved,
+      historyWarning: historySaved ? '' : '편성표는 저장했지만 변경 이력 테이블이 없어 이전 버전은 보관하지 못했습니다. supabase-upgrade-v2.sql을 실행하면 변경 이력 기능을 사용할 수 있습니다.',
+      preview,
+      plan: Array.isArray(saved) ? saved[0] : null
+    });
+  } catch (error) {
+    console.error('편성표 저장 오류:', error.message);
+    return sendJson(res, 502, { error: error.message });
+  }
+}
+
+async function handleFormationPlanHistory(req, res, requestUrl) {
+  const planType = cleanString(requestUrl.searchParams.get('planType')).toLowerCase();
+  const planDate = cleanString(requestUrl.searchParams.get('date'));
+  if (!['ktx', 'eum'].includes(planType) || !validateIsoDate(planDate)) {
+    return sendJson(res, 400, { error: '편성표 종류와 날짜를 확인해 주세요.' });
+  }
+  try {
+    const query = new URLSearchParams({
+      select: 'id,plan_type,plan_date,title,source_file,row_count,original_uploaded_at,archived_at,reason',
+      plan_type: `eq.${planType}`, plan_date: `eq.${planDate}`, order: 'archived_at.desc', limit: '20'
+    });
+    const versions = await supabaseRequest(`formation_plan_versions?${query.toString()}`);
+    return sendJson(res, 200, { ok: true, versions: Array.isArray(versions) ? versions : [] });
+  } catch (error) {
+    return sendJson(res, 503, { error: '변경 이력 기능을 사용하려면 Supabase에서 supabase-upgrade-v2.sql을 먼저 실행해 주세요.' });
+  }
+}
+
+async function handleFormationPlanRestore(req, res) {
+  let payload;
+  try { payload = await readJsonBody(req); }
+  catch (error) { return sendJson(res, 400, { error: error.message }); }
+  const id = cleanString(payload.id);
+  if (!/^[0-9a-f-]{36}$/i.test(id)) return sendJson(res, 400, { error: '복구할 이력 ID가 올바르지 않습니다.' });
+  try {
+    const versions = await supabaseRequest(`formation_plan_versions?${new URLSearchParams({ select: '*', id: `eq.${id}`, limit: '1' }).toString()}`);
+    const version = Array.isArray(versions) ? versions[0] : null;
+    if (!version) return sendJson(res, 404, { error: '선택한 이전 편성표를 찾지 못했습니다.' });
+    const current = await getExistingPlan(version.plan_type, version.plan_date);
+    if (current) {
+      try { await archivePlanVersion(current, 'before_restore'); }
+      catch (error) { console.warn('복구 전 현재 버전 백업 실패:', error.message); }
+    }
+    const saved = await supabaseRequest(`${SUPABASE_TABLE}?on_conflict=plan_type%2Cplan_date`, {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates,return=representation' },
+      body: JSON.stringify({
+        plan_type: version.plan_type,
+        plan_date: version.plan_date,
+        title: version.title,
+        source_file: version.source_file,
+        row_count: version.row_count,
+        rows: version.rows,
+        uploaded_at: new Date().toISOString()
+      })
+    });
+    return sendJson(res, 200, { ok: true, message: `${PLAN_TYPE_NAMES[version.plan_type]} ${version.plan_date} 편성표를 이전 버전으로 복구했습니다.`, plan: Array.isArray(saved) ? saved[0] : null });
+  } catch (error) {
+    return sendJson(res, 503, { error: `편성표 복구에 실패했습니다. 변경 이력 SQL 실행 여부를 확인해 주세요. (${error.message})` });
+  }
+}
+
+function serveStatic(res, pathname) {
+  const requestedPath = pathname === '/' ? '/index.html' : pathname;
+  let decodedPath;
+  try { decodedPath = decodeURIComponent(requestedPath); } catch { res.writeHead(400); return res.end('Bad Request'); }
+  const filePath = path.resolve(PUBLIC_DIR, `.${decodedPath}`);
+  if (!filePath.startsWith(PUBLIC_DIR + path.sep) && filePath !== path.join(PUBLIC_DIR, 'index.html')) {
+    res.writeHead(403); return res.end('Forbidden');
+  }
+  fs.readFile(filePath, (error, contents) => {
+    if (error) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('Not Found'); }
+    const contentType = MIME_TYPES[path.extname(filePath).toLowerCase()] || 'application/octet-stream';
+    res.writeHead(200, { 'Content-Type': contentType, 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'strict-origin-when-cross-origin', 'Cache-Control': path.basename(filePath) === 'index.html' || path.basename(filePath) === 'app.js' ? 'no-cache' : 'public, max-age=300' });
+    res.end(contents);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  const requestUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+  if (req.method === 'GET' && requestUrl.pathname === '/api/healthz') {
+    return sendJson(res, 200, { ok: true, storageConfigured: storageConfigured(), publicUploadEnabled: true });
+  }
+  if (req.method === 'GET' && requestUrl.pathname === '/api/search') return handleSearch(req, res, requestUrl);
+  if (req.method === 'GET' && requestUrl.pathname === '/api/formation-search') return handleFormationSearch(req, res, requestUrl);
+  if (req.method === 'GET' && requestUrl.pathname === '/api/depot-status') {
+    const date = (requestUrl.searchParams.get('date') || '').trim();
+    if (!validateIsoDate(date)) return sendJson(res, 400, { error: '조회 날짜를 확인해 주세요.' });
+    try { return sendJson(res, 200, await getDepotStatus(date)); }
+    catch (error) { return sendJson(res, 502, { error: error.message }); }
+  }
+  if (req.method === 'GET' && requestUrl.pathname === '/api/formation-plan-history') return handleFormationPlanHistory(req, res, requestUrl);
+  if (req.method === 'POST' && requestUrl.pathname === '/api/formation-plan-restore') return handleFormationPlanRestore(req, res);
+  if (req.method === 'POST' && requestUrl.pathname === '/api/formation-plans/preview') return handleFormationPlanPreview(req, res);
+  if (req.method === 'GET' && requestUrl.pathname === '/api/formation') {
+    const trainNo = (requestUrl.searchParams.get('trainNo') || '').trim();
+    const date = (requestUrl.searchParams.get('date') || '').trim();
+    if (!/^\d{1,6}$/.test(trainNo) || !/^\d{8}$/.test(date)) return sendJson(res, 400, { error: '열차번호와 날짜를 올바르게 입력해 주세요.' });
+    const iso = `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6, 8)}`;
+    return sendJson(res, 200, await getFormationInfo(trainNo, iso));
+  }
+  if (req.method === 'POST' && requestUrl.pathname === '/api/formation-plans/upload') return handleFormationPlanUpload(req, res);
+  if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405, { Allow: 'GET, HEAD, POST, DELETE' }); return res.end('Method Not Allowed'); }
+  serveStatic(res, requestUrl.pathname);
+});
+
+server.listen(PORT, HOST, () => console.log(`TrainInfo Web is running at http://localhost:${PORT}`));
