@@ -1,0 +1,16 @@
+{
+  "name": "traininfo-web",
+  "version": "1.6.0",
+  "private": true,
+  "description": "iPhone-friendly TrainInfo web app with searchable and uploadable KTX/KTX-Eum formation plans",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "busboy": "^1.6.0",
+    "exceljs": "^4.4.0"
+  }
+}
