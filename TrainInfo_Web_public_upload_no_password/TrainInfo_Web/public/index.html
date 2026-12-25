@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f3f6fb">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="열차 운행 정보">
+  <meta name="description" content="열차 번호와 날짜로 정차역, 도착·출발 시간, 지연 정보를 조회합니다.">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="stylesheet" href="/styles.css">
+  <title>열차 운행 정보</title>
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="열차 운행 정보 홈">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" role="img"><path d="M7 2.8h10a3 3 0 0 1 3 3v9.1a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3V5.8a3 3 0 0 1 3-3Zm-1 5v5.1h12V7.8H6Zm2.3 7.1a1.2 1.2 0 1 0 0 2.4 1.2 1.2 0 0 0 0-2.4Zm7.4 0a1.2 1.2 0 1 0 0 2.4 1.2 1.2 0 0 0 0-2.4ZM7.5 20l1.4-2.1h6.2l1.4 2.1h-2.3l-.6-.8h-3.2l-.6.8H7.5Z"/></svg>
+        </span>
+        <span>열차 운행 정보</span>
+      </a>
+      <div class="topbar-actions">
+        <button class="upload-nav-link" id="uploadPanelToggle" type="button" aria-expanded="false" aria-controls="planUpload">편성표 관리</button>
+        <button class="theme-button" id="themeToggle" type="button" aria-label="화면 테마 변경" title="화면 테마 변경">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a8.8 8.8 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <section class="intro">
+      <p class="eyebrow">TRAIN INFORMATION</p>
+      <h1>열차 운행 정보를<br><span>간편하게 조회하세요.</span></h1>
+      <p class="intro-copy">열차번호로 운행 시간표를 확인하거나, 편성번호로 해당 차량의 운행 열차를 찾아보세요.</p>
+    </section>
+
+    <section id="searchCard" class="search-card" aria-labelledby="searchTitle">
+      <div class="card-heading">
+        <div>
+          <p class="eyebrow">SEARCH</p>
+          <h2 id="searchTitle">열차 정보 조회</h2>
+        </div>
+        <span class="live-mark"><i></i> 조회</span>
+      </div>
+      <form id="searchForm">
+        <div class="search-mode" role="group" aria-label="조회 방식">
+          <button id="modeTrainNo" class="mode-button is-active" type="button" aria-pressed="true">열차번호 조회</button>
+          <button id="modeFormation" class="mode-button" type="button" aria-pressed="false">편성번호 조회</button>
+        </div>
+
+        <div id="planTypeField" class="plan-type-field" hidden>
+          <label for="planType">차량 종류</label>
+          <div class="input-wrap select-wrap">
+            <select id="planType" name="planType">
+              <option value="ktx">KTX</option>
+              <option value="eum">KTX-이음</option>
+            </select>
+          </div>
+        </div>
+
+        <label id="searchValueLabel" for="searchValue">열차 번호</label>
+        <div class="input-wrap train-input-wrap">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 2.8h10a3 3 0 0 1 3 3v9.1a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3V5.8a3 3 0 0 1 3-3Zm-1 5v5.1h12V7.8H6Zm2.3 7.1a1.2 1.2 0 1 0 0 2.4 1.2 1.2 0 0 0 0-2.4Zm7.4 0a1.2 1.2 0 1 0 0 2.4 1.2 1.2 0 0 0 0-2.4Z"/></svg>
+          <input id="searchValue" name="searchValue" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" placeholder="예: 37" autocomplete="off" required>
+        </div>
+
+        <label for="runDate" class="date-label">운행 날짜</label>
+        <div class="input-wrap">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 2v3M17 2v3M4 8h16M5 4h14a1 1 0 0 1 1 1v14H4V5a1 1 0 0 1 1-1Zm3 8h3v3H8v-3Z"/></svg>
+          <input id="runDate" name="runDate" type="date" required>
+        </div>
+
+        <button class="submit-button" id="submitButton" type="submit">
+          <span id="submitText">운행 정보 조회</span>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+        </button>
+      </form>
+      <p id="formNote" class="form-note">열차번호를 입력하면 정차역별 도착·출발 시간과 지연 정보를 확인합니다.</p>
+    </section>
+
+
+
+    <section class="notice" aria-label="안내">
+      <span class="notice-icon">i</span>
+      <p>운행 및 지연 정보는 원본 조회 서비스의 응답을 바탕으로 표시됩니다. 실제 운행 상황과 차이가 있을 수 있으니 중요한 일정은 코레일 공식 안내도 함께 확인해 주세요.</p>
+    </section>
+
+    <section id="errorBox" class="error-box" role="alert" hidden></section>
+
+    <section id="formationSearchResults" class="results-card formation-search-results" aria-live="polite" hidden>
+      <div class="result-header">
+        <div>
+          <p class="eyebrow">FORMATION SEARCH</p>
+          <h2 id="formationSearchTitle">편성 검색 결과</h2>
+        </div>
+        <span class="type-pill" id="formationSearchType"></span>
+      </div>
+      <div class="result-meta">
+        <span class="meta-icon" aria-hidden="true">▦</span>
+        <span id="formationSearchDate"></span>
+        <span class="meta-divider"></span>
+        <strong id="formationSearchCount"></strong>
+      </div>
+      <p id="formationSearchMessage" class="formation-message"></p>
+      <section id="formationTimeline" class="formation-timeline" hidden aria-label="편성 하루 운행 타임라인"></section>
+      <div id="formationSearchMatches" class="formation-matches"></div>
+    </section>
+
+    <section id="formationInlineTrainDetails" class="results-card formation-inline-train-details formation-inline-train-details-global" aria-live="polite" aria-label="선택한 운행 열차 시간표" hidden></section>
+
+    <section id="results" class="results-card" aria-live="polite" hidden>
+      <div class="result-header">
+        <div>
+          <p class="eyebrow">RESULT</p>
+          <h2><span id="resultTrainNo"></span><span>번 열차</span></h2>
+        </div>
+        <span class="type-pill" id="resultType"></span>
+      </div>
+      <div class="result-meta">
+        <span class="meta-icon" aria-hidden="true">▦</span>
+        <span id="resultDate"></span>
+        <span class="meta-divider"></span>
+        <strong id="stopCount"></strong>
+      </div>
+      <section id="formationPanel" class="formation-panel" aria-label="KTX 편성 정보" hidden>
+        <div class="formation-heading">
+          <div>
+            <p class="eyebrow">FORMATION PLAN</p>
+            <h3>편성 정보</h3>
+          </div>
+          <span id="formationPlanDate" class="formation-plan-date"></span>
+        </div>
+        <p id="formationMessage" class="formation-message" role="status"></p>
+        <div id="formationMatches" class="formation-matches"></div>
+      </section>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr><th scope="col">정차역</th><th scope="col">도착</th><th scope="col">출발</th><th scope="col">지연</th></tr>
+          </thead>
+          <tbody id="stopRows"></tbody>
+        </table>
+      </div>
+      <p class="table-footnote">표시된 시간과 지연 정보는 조회 시점의 서버 응답 기준입니다.</p>
+    </section>
+
+    <section class="history-card" aria-labelledby="historyTitle">
+      <div class="history-heading">
+        <div>
+          <p class="eyebrow">RECENT SEARCHES</p>
+          <h2 id="historyTitle">최근 검색기록 <span id="historyCount" class="history-count">0건</span></h2>
+        </div>
+        <button id="clearHistoryButton" class="text-button" type="button" disabled>전체 삭제</button>
+      </div>
+      <p id="historyEmpty" class="history-empty">아직 검색기록이 없습니다. 열차 운행 정보를 조회하면 여기에 자동으로 저장됩니다.</p>
+      <ul id="historyList" class="history-list" aria-label="최근 검색기록"></ul>
+      <p id="historyStatus" class="history-status" role="status" aria-live="polite"></p>
+    </section>
+
+    <section id="favoritesCard" class="history-card favorites-card" aria-labelledby="favoritesTitle">
+      <div class="history-heading">
+        <div>
+          <p class="eyebrow">SAVED FORMATIONS</p>
+          <h2 id="favoritesTitle">즐겨찾기 편성 <span id="favoriteCount" class="history-count">0개</span></h2>
+        </div>
+      </div>
+      <p id="favoritesEmpty" class="history-empty">자주 확인하는 편성을 별표로 저장하면 여기에 모아둘 수 있습니다.</p>
+      <ul id="favoritesList" class="history-list" aria-label="즐겨찾기 편성 목록"></ul>
+    </section>
+
+    <section id="depotDashboard" class="dashboard-card" aria-labelledby="depotDashboardTitle">
+      <div class="dashboard-heading">
+        <div>
+          <p class="eyebrow">DEPOT OVERVIEW</p>
+          <h2 id="depotDashboardTitle">기지별 차량 현황</h2>
+          <p class="dashboard-subtitle">선택한 날짜의 편성표 기준 계획 정보입니다. 실시간 차량 위치는 아닙니다.</p>
+        </div>
+        <button id="refreshDepotDashboard" class="small-outline-button" type="button">새로고침</button>
+      </div>
+      <div class="dashboard-date-row">
+        <label for="dashboardDate">현황 날짜</label>
+        <input id="dashboardDate" type="date">
+      </div>
+      <div id="depotDashboardStatus" class="dashboard-status" role="status" aria-live="polite">기지별 현황을 불러오고 있습니다.</div>
+      <div id="depotDashboardStats" class="dashboard-summary" aria-label="현황 요약"></div>
+      <div id="depotDashboardContent" class="depot-groups"></div>
+    </section>
+
+    <section id="planUpload" class="plan-upload-section" aria-labelledby="planUploadTitle">
+      <div class="upload-section-heading">
+        <div>
+          <p class="eyebrow">FORMATION PLAN MANAGEMENT</p>
+          <h2 id="planUploadTitle">편성표 관리</h2>
+          <p class="upload-intro">KTX와 KTX-이음 편성표를 미리 분석한 뒤 저장합니다. 요일별 행 위치 변화와 기지 색상 범례를 자동으로 확인합니다.</p>
+        </div>
+        <button id="uploadPanelClose" class="upload-close-button" type="button" aria-label="편성표 관리 닫기">×</button>
+      </div>
+
+      <div class="upload-common-fields">
+        <div class="upload-field">
+          <label for="planUploadDate">편성표 기준 날짜</label>
+          <div class="input-wrap">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 2v3M17 2v3M4 8h16M5 4h14a1 1 0 0 1 1 1v14H4V5a1 1 0 0 1 1-1Z"/></svg>
+            <input id="planUploadDate" type="date" required>
+          </div>
+        </div>
+      </div>
+      <p id="uploadSetupStatus" class="upload-setup-status" role="status" aria-live="polite">업로드 연결 상태를 확인하고 있습니다.</p>
+
+      <div class="upload-type-grid">
+        <form id="ktxUploadForm" class="upload-type-card" data-plan-type="ktx">
+          <div class="upload-type-heading">
+            <span class="upload-type-icon">K</span>
+            <div><h3>KTX 편성표</h3><p>일반 KTX 편성운용계획 엑셀</p></div>
+          </div>
+          <label class="file-picker" for="ktxPlanFile">
+            <span class="file-picker-main">엑셀 파일 선택</span>
+            <span id="ktxFileName" class="file-picker-name">선택된 파일 없음</span>
+            <input id="ktxPlanFile" type="file" accept=".xlsx,.xlsm,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel.sheet.macroEnabled.12" required>
+          </label>
+          <button class="preview-button" type="button" id="ktxPreviewButton">먼저 미리보기</button>
+          <div id="ktxPreview" class="upload-preview" hidden></div>
+          <button class="upload-submit-button" type="submit" id="ktxUploadButton" disabled>KTX 편성표 저장</button>
+          <p id="ktxUploadStatus" class="upload-status" role="status" aria-live="polite"></p>
+        </form>
+
+        <form id="eumUploadForm" class="upload-type-card" data-plan-type="eum">
+          <div class="upload-type-heading">
+            <span class="upload-type-icon eum">E</span>
+            <div><h3>이음 편성표</h3><p>KTX-이음 차량편성 운용계획 엑셀</p></div>
+          </div>
+          <label class="file-picker" for="eumPlanFile">
+            <span class="file-picker-main">엑셀 파일 선택</span>
+            <span id="eumFileName" class="file-picker-name">선택된 파일 없음</span>
+            <input id="eumPlanFile" type="file" accept=".xlsx,.xlsm,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel.sheet.macroEnabled.12" required>
+          </label>
+          <button class="preview-button" type="button" id="eumPreviewButton">먼저 미리보기</button>
+          <div id="eumPreview" class="upload-preview" hidden></div>
+          <button class="upload-submit-button" type="submit" id="eumUploadButton" disabled>이음 편성표 저장</button>
+          <p id="eumUploadStatus" class="upload-status" role="status" aria-live="polite"></p>
+        </form>
+      </div>
+      <div class="plan-history-tools">
+        <button id="loadPlanHistoryButton" class="small-outline-button" type="button">선택 날짜의 업로드 변경 이력 보기</button>
+        <div id="planHistoryPanel" class="plan-history-panel" hidden></div>
+      </div>
+      <p class="upload-footnote">엑셀 파일(.xlsx, .xlsm)만 등록할 수 있습니다. 업로드 전 미리보기에서 요일 시트, 인식 편성 수, 운행 행로 및 기지 분류를 확인할 수 있습니다. 변경 이력·복구를 쓰려면 안내된 추가 SQL을 한 번 실행해야 합니다.</p>
+    </section>
+
+    <div id="uploadPanelBackdrop" class="upload-panel-backdrop" hidden></div>
+
+    <details class="install-help">
+      <summary>아이폰 홈 화면에 추가하는 방법</summary>
+      <ol>
+        <li>Safari에서 이 웹사이트를 엽니다.</li>
+        <li>화면 아래의 <strong>공유</strong> 버튼을 누릅니다.</li>
+        <li><strong>홈 화면에 추가</strong>를 선택합니다.</li>
+      </ol>
+      <p>추가한 아이콘을 누르면 앱처럼 바로 열 수 있습니다. 별도의 APK 설치는 필요하지 않습니다.</p>
+    </details>
+
+    <nav class="mobile-bottom-nav" aria-label="주요 메뉴">
+      <button type="button" data-bottom-action="train" class="is-active" aria-current="page">
+        <span class="nav-icon" aria-hidden="true">🚆</span><span class="nav-label">열차 조회</span>
+      </button>
+      <button type="button" data-bottom-action="formation">
+        <span class="nav-icon" aria-hidden="true">▦</span><span class="nav-label">편성 조회</span>
+      </button>
+      <button type="button" data-bottom-action="depot">
+        <span class="nav-icon" aria-hidden="true">⌂</span><span class="nav-label">기지 현황</span>
+      </button>
+      <button type="button" data-bottom-action="upload">
+        <span class="nav-icon" aria-hidden="true">↑</span><span class="nav-label">편성표 관리</span>
+      </button>
+    </nav>
+
+    <footer>
+      <p>열차 운행 정보 · 웹 버전</p>
+      <p>열차 정보 제공: 한국철도공사 조회 서비스</p>
+      <p class="copyright">원본 TrainInfo Android 프로젝트: Dark Tornado · Apache License 2.0</p>
+    </footer>
+  </main>
+  <script src="/app.js" defer></script>
+</body>
+</html>
